@@ -1422,15 +1422,28 @@ function lockWallet(address, command, t) {
 async function withWallet(opts, t, fn, command = null) {
   const pair = await loadWallet(opts.keystore, t);
   const unlock = command === null ? () => {} : lockWallet(pair.address, command, t);
+
   try {
     log(t("connecting", { rpc: opts.rpc }));
     const client = await connectSigner(opts.rpc, pair, t);
+
+    let commandFailed = false;
+
     try {
       const journal = openJournal(pair.address);
       log(t("wallet", { address: pair.address }));
       return await fn(client, pair, journal);
+    } catch (error) {
+      commandFailed = true;
+      throw error;
     } finally {
-      await client.disconnect();
+      try {
+        await client.disconnect();
+      } catch (disconnectError) {
+        if (!commandFailed) {
+          throw disconnectError;
+        }
+      }
     }
   } finally {
     unlock();

@@ -821,6 +821,52 @@ test("claim: a nonce below the address's previous one is raised once and retried
   const nonces = w.calls.filter((c) => c[0] === "claim").map((c) => c[1]);
   assert.deepEqual(nonces.slice(1), ["9795611691629000001"]);
 });
+test("wallet cleanup does not mask the original command error when disconnect also fails", async () => {
+  const w = world();
+  const primary = "PRIMARY_READ_FAILURE";
+  const cleanup = "DISCONNECT_CLEANUP_FAILURE";
+
+  w.api.query.system.account = async () => {
+    throw new Error(primary);
+  };
+
+  w.deps.sdk = {
+    ...w.deps.sdk,
+    FlopClient: {
+      createWithKeypair: async (rpc, pair, options) => {
+        assert.equal(options.expectedGenesisHash, TESTNET_GENESIS);
+        return {
+          api: w.api,
+          signer: pair,
+          disconnect: async () => {
+            throw new Error(cleanup);
+          },
+        };
+      },
+    },
+  };
+
+  const previousUpdateCheck = process.env.FLOP_OPERATOR_NO_UPDATE_CHECK;
+  process.env.FLOP_OPERATOR_NO_UPDATE_CHECK = "1";
+
+  try {
+    const { code, out } = await run(w, [
+      "status",
+      "--keystore",
+      keystore,
+    ]);
+
+    assert.equal(code, 1);
+    assert.match(out, new RegExp(primary));
+    assert.doesNotMatch(out, new RegExp(cleanup));
+  } finally {
+    if (previousUpdateCheck === undefined) {
+      delete process.env.FLOP_OPERATOR_NO_UPDATE_CHECK;
+    } else {
+      process.env.FLOP_OPERATOR_NO_UPDATE_CHECK = previousUpdateCheck;
+    }
+  }
+});
 
 test("an unreachable RPC gets a plain message", async () => {
   const w = world();
