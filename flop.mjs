@@ -1575,8 +1575,10 @@ async function cmdSpend(opts, t, lang) {
   const prompts = typeof opts.prompt === "string" ? [opts.prompt] : PROMPTS[lang] ?? PROMPTS.tr;
   // Without --prompt every session sends a task-specific CSV dataset (most of the compute; --input-tokens 0 leaves it out).
   const useTable = typeof opts.prompt !== "string" && s.inputTokens > 0;
-  process.once("SIGINT", () => { log(); log(t("interrupted")); process.exit(130); });
-  await withWallet(opts, t, async (client, pair, journal) => {
+  const onSigint = () => { log(); log(t("interrupted")); process.exit(130); };
+  process.once("SIGINT", onSigint);
+  try {
+    await withWallet(opts, t, async (client, pair, journal) => {
     let taskCursor = readTaskCursor(pair.address);
     log(`Görev sırası: ${taskCursor + 1}/${DATA_TASKS.length} · Başarılı görevden sonra otomatik ilerler.`);
     for (const entry of pendingEntries(journal)) {
@@ -1907,6 +1909,9 @@ async function cmdSpend(opts, t, lang) {
     const settling = journal.data.channels.filter((c) => c.status === "settling").length;
     if (settling > 0) log(t("spendNotFinal", { n: settling }));
   }, "spend");
+  } finally {
+    process.removeListener("SIGINT", onSigint);
+  }
 }
 
 // ---------- main ----------
@@ -1914,10 +1919,10 @@ async function cmdSpend(opts, t, lang) {
 /**
  * The polkadot client logs every dropped connection and failed request ("API-WS: disconnected …", "RPC-CORE: … Failed
  * WS Request"); the tool already waits those out and says so. They become one short note at most every 5 minutes.
- * FLOP_OPERATOR_DEBUG=1 or FLOP_OPERATOR_DEBUG=1 shows them as they are. Returns a function that puts the console back.
+ * FLOP_OPERATOR_DEBUG=1 shows them as they are. Returns a function that puts the console back.
  */
 function quietRpcNoise(t) {
-  if (process.env.FLOP_OPERATOR_DEBUG !== undefined || process.env.FLOP_OPERATOR_DEBUG === "1") return () => {};
+  if (process.env.FLOP_OPERATOR_DEBUG === "1") return () => {};
   const kept = { error: console.error, warn: console.warn };
   const isNoise = (args) => args.length >= 2 && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(args[0]))
     && /^\s*(API-WS|RPC-CORE):$/.test(String(args[1]));
