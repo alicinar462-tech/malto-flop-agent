@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local runtime data
+.flop-operator/
+.wallet/
+keystore.json
+
+# Backups
+*.backup
+*.brand-backup
+
+# Temporary source snapshot
+flop-source.txt
+
+# Operating system
+.DS_Store
+Thumbs.db
