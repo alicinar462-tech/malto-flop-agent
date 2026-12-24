@@ -357,6 +357,21 @@ Değerlendirmede kullanılan başlıca unsurlar:
 
 Uygun olmayan miner'lar elenebilir ve nedenleri raporlanabilir.
 
+### Minimum escrow yönetimi
+
+Bir miner, oturum başlatılmadan önce minimum escrow tutarının yetersiz olduğunu bildirirse:
+
+- Bildirilen minimum tutar öğrenilir ve kaydedilir.
+- Aynı oturum başka bir uygun miner ile denenir.
+- Bu durum tek başına miner'ın başarısız olarak işaretlenmesine neden olmaz.
+- Miner gereksiz yere cooldown listesine alınmaz.
+
+### Bütçe nedeniyle miner bulunamaması
+
+Bütün miner'lar yalnızca kalıcı bütçe kısıtları nedeniyle elenmişse gereksiz bekleme ve yeniden deneme döngüsü başlatılmaz.
+
+Geçici veya farklı nedenlerle uygun miner bulunamaması durumunda mevcut yeniden deneme davranışı korunur.
+
 ### Başarısız miner'ların geçici olarak dışlanması
 
 Belirli başarısızlık türlerinde miner veya aynı sunucudaki ilişkili miner'lar belirli süre boyunca yeniden seçilmeyebilir.

@@ -111,6 +111,26 @@ export function extractMinerPairs(text) {
 export function summarizeFlopscan(record, nowMs) {
   const work = record?.work ?? {};
   const sessions = Array.isArray(work.recentSessions) ? work.recentSessions : [];
+    // Paid sessions with known compute output, newest first.
+  // Six hours gives the ranking a wider sample than the two-hour health gate.
+  const done = sessions
+    .filter((s) => {
+      const openedAt = Number(s.openedAt);
+      const gn = Number(s.aggregateGn);
+      return s.paymentStatus === "PAID"
+        && Number.isFinite(openedAt)
+        && nowMs - openedAt >= 0
+        && nowMs - openedAt < 6 * 3600e3
+        && Number.isFinite(gn)
+        && gn >= 0;
+    })
+    .map((s) => ({
+      at: Number(s.openedAt),
+      escrow: BigInt(s.escrow ?? 0),
+      agent: s.agent ?? null,
+      gn: Number(s.aggregateGn),
+    }))
+    .sort((a, b) => b.at - a.at);
   const within2h = (s) => nowMs - Number(s.updatedAt) < 2 * 3600e3;
   const paid = sessions.filter((s) => s.paymentStatus === "PAID" && within2h(s));
   const paidEscrows = paid.map((s) => BigInt(s.escrow));
@@ -147,6 +167,7 @@ export function summarizeFlopscan(record, nowMs) {
     openNow: sessions.filter((s) => s.status === "open").length,
     recentCount: sessions.length,
     opened1h: lastHour.length,
+    done,
     worker: record?.workerBuild?.version ?? null,
     cached: false,
   };
@@ -226,11 +247,58 @@ export function rankCandidates(candidates, options = {}) {
     if (reason === null) ok.push({ ...c, score: scoreMiner(c) });
     else skipped.push({ ...c, reason });
   }
+
   const inFlight = (c) => (c.flopscan === null ? 1e9 : c.flopscan.inFlight);
-  ok.sort((x, y) => y.score - x.score || inFlight(x) - inFlight(y));
+  const gn = (c) => (
+    typeof c.typicalGn === "number" && Number.isFinite(c.typicalGn)
+      ? c.typicalGn
+      : -1
+  );
+
+  ok.sort((x, y) =>
+    y.score - x.score
+    || inFlight(x) - inFlight(y)
+    || gn(y) - gn(x)
+  );
+
   return { ok, skipped };
 }
+/**
+ * Average completed G_n from the latest comparable paid sessions.
+ * Only sessions within 80%-125% of the target escrow are considered.
+ * At least 3 samples are required; otherwise returns null.
+ */
+export function typicalGn(done, escrow) {
+  if (!Array.isArray(done) || done.length === 0) return null;
 
+  let target;
+  try {
+    target = BigInt(escrow);
+  } catch {
+    return null;
+  }
+
+  if (target <= 0n) return null;
+
+  const comparable = done
+    .filter((s) => {
+      try {
+        const amount = BigInt(s.escrow);
+        return amount * 100n >= target * 80n
+          && amount * 100n <= target * 125n
+          && Number.isFinite(Number(s.gn))
+          && Number(s.gn) > 0;
+      } catch {
+        return false;
+      }
+    })
+    .slice(0, 12);
+
+  if (comparable.length < 3) return null;
+
+  return comparable.reduce((sum, s) => sum + Number(s.gn), 0)
+    / comparable.length;
+}
 /**
  * Escrow for one session: what the user wants to spend per session, raised to the miner's
  * force-open floor, to twice the worst turn tariff and to the smallest escrow the miner serves
@@ -268,14 +336,23 @@ export function promptFor(model, prompt) {
   return /qwen3/i.test(model) && prompt.includes("/no_think") === false ? `${prompt} /no_think` : prompt;
 }
 
-/** Reply text for display: reasoning blocks removed, whitespace collapsed. */
+/** Reply text for display: reasoning blocks and malformed think tags removed. */
 export function cleanReply(text) {
-  let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, " ");
-  const open = s.indexOf("<think>");
-  if (open !== -1) s = s.slice(0, open);
-  // Some miners leak the chat template's role line ("assistant" on its own line, or "Assistant:") before the answer.
+  const withoutReasoning = (value) => {
+    const s = String(value ?? "")
+      .replace(/<think>[\s\S]*?<\/think>/g, " ")
+      .replace(/^[\s\S]*<\/think>(?=[\s\S]*\S)/, "")
+      .replace(/<\/think>/g, "");
+    const open = s.indexOf("<think>");
+    return open === -1 ? s : s.slice(0, open);
+  };
+
+  let s = withoutReasoning(text);
+
+  // Some miners leak the chat template's role line before the answer.
   s = s.replace(/^\s*(?:<\|im_start\|>)?assistant\s*(?::|\r?\n)\s*/i, "");
-  // Small Qwen3 models sometimes echo switch words such as "/yes" before the answer.
+
+  // Small Qwen3 models sometimes echo switch words such as "/yes".
   return s.replace(/\s+/g, " ").trim().replace(/^(?:\/[A-Za-z_]+\s*)+/, "").trim();
 }
 

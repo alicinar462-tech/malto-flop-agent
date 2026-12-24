@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseFlop, formatFlop, parseArgs, positiveInt, extractMinerPairs, summarizeFlopscan, flopscanGate, exclusionReason, scoreMiner,
-  rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText, dataPrompt, DATA_QUESTION, DATA_TASKS, dataTaskFor
+  rankCandidates, typicalGn, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, parseMinimumEscrow, unknownOptions, UNIT, summarizeSkipped, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText, dataPrompt, DATA_QUESTION, DATA_TASKS, dataTaskFor
 } from "../lib.mjs";
 
 const A = "5FNcP6DJeVoxipbzDsv77sHPQQnB93JcRK4yWnA4857pnJhU";
@@ -99,7 +99,56 @@ test("summarizeFlopscan on the live record shape", () => {
   assert.equal(empty.refunded2h, 0);
   assert.equal(empty.lastPaidMin, null);
 });
+test("summarizeFlopscan preserves paid compute history by escrow", () => {
+  const s = summarizeFlopscan({
+    isActive: true,
+    calibration: { leaseState: "active" },
+    work: {
+      recentSessions: [
+        {
+          paymentStatus: "PAID",
+          escrow: "1000000000000000000",
+          aggregateGn: 5000000,
+          openedAt: NOW - 10 * 60e3,
+          updatedAt: NOW - 5 * 60e3,
+          agent: "agent-a",
+        },
+        {
+          paymentStatus: "PAID",
+          escrow: "2000000000000000000",
+          aggregateGn: 9000000,
+          openedAt: NOW - 20 * 60e3,
+          updatedAt: NOW - 15 * 60e3,
+          agent: "agent-b",
+        },
+        {
+          paymentStatus: "REFUNDED",
+          escrow: "1000000000000000000",
+          aggregateGn: 0,
+          openedAt: NOW - 30 * 60e3,
+          updatedAt: NOW - 25 * 60e3,
+          agent: "agent-c",
+        },
+        {
+          paymentStatus: "PAID",
+          escrow: "1000000000000000000",
+          aggregateGn: 7000000,
+          openedAt: NOW - 7 * 3600e3,
+          updatedAt: NOW - 6 * 3600e3,
+          agent: "agent-d",
+        },
+      ],
+    },
+  }, NOW);
 
+  assert.equal(s.done.length, 2);
+  assert.deepEqual(s.done.map((x) => x.gn), [5000000, 9000000]);
+  assert.deepEqual(s.done.map((x) => x.escrow), [
+    1000000000000000000n,
+    2000000000000000000n,
+  ]);
+  assert.deepEqual(s.done.map((x) => x.agent), ["agent-a", "agent-b"]);
+});
 const goodCandidate = (over = {}) => ({
   address: A, endpoint: "https://a.example", flopscan: summarizeFlopscan(record(), NOW), proof: { ok: true, model: "qwen/qwen3-8b" },
   capacity: { cap: 100n, free: 50n, rate: 10n, fits: true }, escrow: 5n * 10n ** 16n, escrowReason: null, ...over,
@@ -145,7 +194,22 @@ test("ranking prefers a working, least busy miner", () => {
   assert.equal(scoreMiner(goodCandidate({ flopscan: { ...f, paid2h: 10, refunded2h: 2 } })), scoreMiner(steady) - 5, "2 refunds in 12 cost round(30*2/12)");
   assert.equal(scoreMiner(goodCandidate({ flopscan: { ...f, paid2h: 10, cached: true } })), scoreMiner(steady) - 5, "cached data counts a little less");
 });
+test("typicalGn averages the latest comparable paid sessions", () => {
+  const done = [
+    { escrow: 100n, gn: 900 },
+    { escrow: 100n, gn: 600 },
+    { escrow: 100n, gn: 300 },
+    { escrow: 200n, gn: 10000 },
+    { escrow: 50n, gn: 20000 },
+  ];
 
+  assert.equal(typicalGn(done, 100n), 600);
+  assert.equal(typicalGn(done.slice(0, 2), 100n), null, "fewer than 3 samples");
+  assert.equal(typicalGn(done, 1000n), null, "no comparable escrow");
+  assert.equal(typicalGn([], 100n), null, "no history");
+  assert.equal(typicalGn(done, 0n), null, "invalid target escrow");
+  assert.equal(typicalGn(null, 100n), null, "missing history");
+});
 test("sizeEscrow raises to the floor and refuses above the caps", () => {
   const base = { perSession: parseFlop("0.05"), floor: 0n, worstTurn: parseFlop("0.0001"), maxPerSession: parseFlop("0.5"), remaining: parseFlop("1"), available: parseFlop("5") };
   assert.equal(sizeEscrow(base).escrow, parseFlop("0.05"));
@@ -187,12 +251,24 @@ test("prompt and reply helpers", () => {
   assert.equal(promptFor("qwen/qwen3-8b", "Merhaba"), "Merhaba /no_think");
   assert.equal(promptFor("qwen/qwen3-8b", "Merhaba /no_think"), "Merhaba /no_think");
   assert.equal(promptFor("qwen/qwen2.5-7b-instruct", "Merhaba"), "Merhaba");
+
+  // Normal and complete reasoning blocks.
   assert.equal(cleanReply("<think>\nhmm\n</think>\n\nBlokzincir  bir defterdir."), "Blokzincir bir defterdir.");
+
+  // Incomplete opening reasoning tags.
   assert.equal(cleanReply("Kısa cevap. <think>yarım kalan düşünce"), "Kısa cevap.");
   assert.equal(cleanReply("<think>sadece düşünce"), "");
+
+  // Malformed or unmatched closing reasoning tags.
+  assert.equal(cleanReply("eski düşünce </think> Gerçek yanıt."), "Gerçek yanıt.");
+  assert.equal(cleanReply("Gerçek yanıt.</think>"), "Gerçek yanıt.");
+  assert.equal(cleanReply("Gerçek yanıt. </think> Devam."), "Devam.");
+
+  // Switch words and ordinary numeric text.
   assert.equal(cleanReply("/yes /yes Blokzincir, bir defterdir."), "Blokzincir, bir defterdir.");
   assert.equal(cleanReply("Yanıt 1/2 oranında"), "Yanıt 1/2 oranında");
-  // A leaked chat-template role line goes; a sentence that merely starts with the word stays.
+
+  // Leaked chat-template role lines.
   assert.equal(cleanReply("assistant\nBlokzincir bir defterdir."), "Blokzincir bir defterdir.");
   assert.equal(cleanReply("<think></think>\n\nAssistant: Blokzincir bir defterdir."), "Blokzincir bir defterdir.");
   assert.equal(cleanReply("<|im_start|>assistant\nKısa cevap."), "Kısa cevap.");

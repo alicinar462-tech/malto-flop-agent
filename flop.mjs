@@ -17,7 +17,7 @@ import { hexToU8a, u8aToHex } from "@polkadot/util";
 import * as sdk from "@flop-labs/sdk";
 import {
   TESTNET_GENESIS, PROMPTS, DATA_TASKS, dataTaskFor, dataPrompt, parseFlop, formatFlop, maxBig, minBig, parseArgs, positiveInt, extractMinerPairs,
-  summarizeFlopscan, flopscanGate, rankCandidates, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, summarizeSkipped,
+  summarizeFlopscan, flopscanGate, rankCandidates, typicalGn, sizeEscrow, recoveryAction, promptFor, cleanReply, makeT, reasonText, summarizeSkipped,
   parseMinimumEscrow, unknownOptions, nextClaimNonce, nonceFloorFrom, chainCachingFetch, newerVersion, multiplierText,
 } from "./lib.mjs";
 
@@ -474,12 +474,22 @@ function saveFlopscanCache(cache) {
 /** Only what the ranking reads, so the cache stays small. */
 function slimRecord(r) {
   return {
-    isActive: r?.isActive, blacklisted: r?.blacklisted, availability: r?.availability,
-    calibration: { leaseState: r?.calibration?.leaseState ?? null }, workerBuild: { version: r?.workerBuild?.version ?? null },
+    isActive: r?.isActive,
+    blacklisted: r?.blacklisted,
+    availability: r?.availability,
+    calibration: { leaseState: r?.calibration?.leaseState ?? null },
+    workerBuild: { version: r?.workerBuild?.version ?? null },
     work: {
-      settled: r?.work?.settled, inFlight: r?.work?.inFlight,
+      settled: r?.work?.settled,
+      inFlight: r?.work?.inFlight,
       recentSessions: (r?.work?.recentSessions ?? []).map((x) => ({
-        paymentStatus: x.paymentStatus, status: x.status, escrow: x.escrow, openedAt: x.openedAt, updatedAt: x.updatedAt, agent: x.agent,
+        paymentStatus: x.paymentStatus,
+        status: x.status,
+        escrow: x.escrow,
+        openedAt: x.openedAt,
+        updatedAt: x.updatedAt,
+        agent: x.agent,
+        aggregateGn: x.aggregateGn,
         capGflopsPerSec: x.capGflopsPerSec,
       })),
     },
@@ -521,14 +531,38 @@ const minimumsFile = () => join(stateDir(), "miner-minimums.json");
 
 /** Minimum escrows miners named when they refused a session, kept for 24 hours: address -> base units. */
 function loadMinimums() {
+  let raw;
+
   try {
-    const raw = JSON.parse(readFileSync(minimumsFile(), "utf8"));
-    const out = {};
-    for (const [address, v] of Object.entries(raw)) if (deps.now() - v.at < MINIMUM_MEMORY_MS) out[address] = BigInt(v.min);
-    return out;
+    raw = JSON.parse(readFileSync(minimumsFile(), "utf8"));
   } catch {
     return {};
   }
+
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+
+  const out = {};
+  const now = deps.now();
+
+  for (const [address, v] of Object.entries(raw)) {
+    if (v === null || typeof v !== "object") continue;
+
+    const at = Number(v.at);
+    if (
+      Number.isFinite(at) === false
+      || now - at < 0
+      || now - at >= MINIMUM_MEMORY_MS
+    ) continue;
+
+    try {
+      const min = BigInt(v.min);
+      if (min > 0n) out[address] = min;
+    } catch {
+      // Bozuk kayıt atlanır; diğer miner kayıtları korunur.
+    }
+  }
+
+  return out;
 }
 
 function rememberMinimum(address, min) {
@@ -538,10 +572,31 @@ function rememberMinimum(address, min) {
   } catch {
     raw = {};
   }
-  raw[address] = { min: min.toString(), at: deps.now() };
+
+  const now = deps.now();
+  const previous = raw[address];
+  let learned = min;
+
+  if (
+    previous
+    && Number.isFinite(Number(previous.at))
+    && now - Number(previous.at) < MINIMUM_MEMORY_MS
+  ) {
+    try {
+      const previousMin = BigInt(previous.min);
+      if (previousMin > learned) learned = previousMin;
+    } catch {
+      // Geçersiz eski kayıt yeni öğrenilen değerle değiştirilir.
+    }
+  }
+
+  raw[address] = { min: learned.toString(), at: now };
+
   mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
   writeFileSync(`${minimumsFile()}.tmp`, JSON.stringify(raw, null, 2), { mode: 0o600 });
   renameSync(`${minimumsFile()}.tmp`, minimumsFile());
+
+  return learned;
 }
 
 const cooldownFile = () => join(stateDir(), "miner-cooldown.json");
@@ -693,12 +748,20 @@ export async function evaluateMiners(api, candidates, p) {
     if (flopscanGate(c.flopscan, gateOptions) !== null) continue;
     const price = p.catalog.get(`${c.address}|${c.model}`) ?? DEFAULT_PRICE;
     const worstTurn = consts.basePerTurn + (promptTokens + BigInt(p.maxTokens)) * price.gnPerToken * price.flopPerGn;
-    const minEscrow = minimums[c.address] ?? c.flopscan?.minPaidEscrow ?? 0n;
+    const minEscrow = maxBig(
+      minimums[c.address] ?? 0n,
+      c.flopscan?.minPaidEscrow ?? 0n,
+    );
     const sized = sizeEscrow({
       perSession: p.perSession, floor: c.floor, worstTurn, maxPerSession: p.maxPerSession, remaining: p.remaining, available: p.available, minEscrow,
     });
     c.escrow = sized.escrow;
-    if (sized.escrow === null) c.escrowReason = `${sized.reason}:${formatFlop(sized.need, 4)}`;
+    if (sized.escrow === null) {
+      c.escrowReason = `${sized.reason}:${formatFlop(sized.need, 4)}`;
+      c.typicalGn = null;
+    } else {
+      c.typicalGn = typicalGn(c.flopscan?.done, sized.escrow);
+    }
   }
   // The network's state, from every servable miner's last two hours: paid sessions against refunded and stuck ones.
   const network = { paid: 0, bad: 0 };
@@ -732,9 +795,17 @@ function printRanking(ranking, t, limit = 10, all = false) {
     ranking.ok.slice(0, limit).forEach((c, i) => {
       const f = c.flopscan;
       log(t("rankRow", {
-        i: i + 1, host: hostOf(c.endpoint), model: c.model, paid: f ? f.paid2h : "?", refunded: f ? f.refunded2h : "?",
+        i: i + 1,
+        host: hostOf(c.endpoint),
+        model: c.model,
+        paid: f ? f.paid2h : "?",
+        refunded: f ? f.refunded2h : "?",
         last: f && f.lastPaidMin !== null ? t("minutesAgo", { n: f.lastPaidMin }) : "-",
-        inflight: f ? f.inFlight : "?", escrow: formatFlop(c.escrow, 4), score: c.score, note: f?.cached ? t("cachedNote") : "",
+        inflight: f ? f.inFlight : "?",
+        gn: c.typicalGn === null || c.typicalGn === undefined ? "-" : Math.round(c.typicalGn).toLocaleString(),
+        escrow: formatFlop(c.escrow, 4),
+        score: c.score,
+        note: f?.cached ? t("cachedNote") : "",
       }));
     });
   }
@@ -1748,6 +1819,26 @@ async function cmdSpend(opts, t, lang) {
       }
       const chosen = ranking.ok[0];
       if (chosen === undefined) {
+        const permanentReasons = new Set([
+          "over_budget",
+          "low_balance",
+          "escrow_above_cap",
+        ]);
+
+        const onlyPermanentLimits = ranking.skipped.length > 0
+          && ranking.skipped.every((c) => {
+            const reason = String(c.reason ?? "").split(":")[0];
+            return permanentReasons.has(reason);
+          });
+
+        if (onlyPermanentLimits) {
+          printRanking(ranking, t, 10, opts.all === true);
+          log(t("noMiner"));
+          printCheapestHint(ranking, t, s.maxPerSession);
+          log("Miner'ların tamamı mevcut bütçe, bakiye veya oturum üst limiti nedeniyle elendi. Bekleme yapılmadan spend sonlandırılıyor.");
+          break;
+        }
+
         idleRounds++;
         if (idleRounds > 2) {
           printRanking(ranking, t, 10, opts.all === true);
@@ -1755,7 +1846,7 @@ async function cmdSpend(opts, t, lang) {
           printCheapestHint(ranking, t, s.maxPerSession);
           break;
         }
-        // Waiting does not lift the cap: say at once which cap would reach a miner, then look again as before.
+
         if (idleRounds === 1) printCheapestHint(ranking, t, s.maxPerSession);
         log(t("noMinerRetry", { sec: 120 }));
         await deps.sleep(120000);
@@ -1835,11 +1926,37 @@ async function cmdSpend(opts, t, lang) {
           runEntries.splice(runEntries.indexOf(entry), 1);
           continue;
         }
+        const message = String(error?.message ?? error);
+        const causes = [
+          message,
+          error?.cause?.message,
+          ...(Array.isArray(error?.cause?.errors)
+            ? error.cause.errors.map((e) => e?.message)
+            : []),
+        ];
+        const namedMinimum = parseMinimumEscrow(causes.join(" "));
+
+        // Explicit minimum-escrow refusal before a channel exists:
+        // learn the miner's minimum and try another miner for the same session.
+        if (
+          namedMinimum !== null
+          && !(error?.channelId instanceof Uint8Array)
+          && !entry.channelId
+        ) {
+          const learned = rememberMinimum(chosen.address, namedMinimum);
+          log(t("sessionFail", { n, error: message.slice(0, 300) }));
+          log(t("minLearned", { min: formatFlop(learned, 4) }));
+
+          const index = runEntries.indexOf(entry);
+          if (index !== -1) runEntries.splice(index, 1);
+
+          continue;
+        }
+
         failed++;
         failStreak++;
         cooldown.add(chosen.address);
         if (error?.channelId instanceof Uint8Array || entry.channelId) costlyStreak++;
-        const message = String(error?.message ?? error);
         log(t("sessionFail", { n, error: message.slice(0, 300) }));
         const diag = error?.stalled ? undefined : deps.sdk.getDirectSessionDiagnostics?.(error);
         if (diag?.recovery) log(t("sdkRecovery", { code: diag.recovery.code, outcome: diag.recovery.outcome }));
@@ -1869,11 +1986,9 @@ async function cmdSpend(opts, t, lang) {
           coolServer(chosen);
         }
         if (message.includes("open submission outcome unknown")) log(t("openUnknown"));
-        const causes = [message, error?.cause?.message, ...(Array.isArray(error?.cause?.errors) ? error.cause.errors.map((e) => e?.message) : [])];
-        const named = parseMinimumEscrow(causes.join(" "));
-        if (named !== null) {
-          rememberMinimum(chosen.address, named);
-          log(t("minLearned", { min: formatFlop(named, 4) }));
+        if (namedMinimum !== null) {
+          const learned = rememberMinimum(chosen.address, namedMinimum);
+          log(t("minLearned", { min: formatFlop(learned, 4) }));
         }
         const channelId = error?.channelId instanceof Uint8Array ? u8aToHex(error.channelId) : entry.channelId;
         if (channelId) {
